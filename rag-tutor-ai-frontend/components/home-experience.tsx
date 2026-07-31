@@ -9,9 +9,14 @@ import {
   API_BASE_URL,
   fetchEmbeddingStatus,
   fetchIngestionTaskStatus,
+  fetchMaterialsFingerprint,
   IngestionTaskResult,
   startIngestion,
+  uploadMaterials,
 } from "@/lib/api/ingestion";
+import { parseApiError } from "@/lib/api/errors";
+import { ensureNamespaceForNewLibrary, namespaceHeaders } from "@/lib/namespace";
+import { syncChatWithMaterials } from "@/lib/chat-storage";
 
 type StatusTone = "idle" | "working" | "success" | "error";
 
@@ -28,18 +33,22 @@ export default function HomeExperience() {
   const [isDeleting, setIsDeleting] = useState(false);
   const [isOpeningChat, setIsOpeningChat] = useState(false);
   const [hasEmbeddedData, setHasEmbeddedData] = useState(false);
+  const [replaceLibrary, setReplaceLibrary] = useState(false);
+  const [uploadProgress, setUploadProgress] = useState<number | null>(null);
   const ingestionTask = useCeleryTask<IngestionTaskResult>({
     fetchStatus: fetchIngestionTaskStatus,
-    queuedMessage: "Training queued",
-    runningMessage: "Training tutor",
-    onSuccess: (taskStatus) => {
+    queuedMessage: "Queued — preparing to index",
+    runningMessage: "Reading and indexing your PDFs",
+    onSuccess: async (taskStatus) => {
       const fileCount = taskStatus.result?.files_processed?.length ?? 0;
       const pageCount = taskStatus.result?.total_pages_extracted ?? 0;
 
       setTone("success");
       setStatus(
-        `Trained ${fileCount} file${fileCount === 1 ? "" : "s"} - ${pageCount} pages`,
+        `Ready — ${fileCount} PDF${fileCount === 1 ? "" : "s"}, ${pageCount} page${pageCount === 1 ? "" : "s"}`,
       );
+
+      await syncChatWithMaterials(await fetchMaterialsFingerprint());
 
       if (fileCount > 0 || pageCount > 0) {
         setHasEmbeddedData(true);
@@ -50,7 +59,7 @@ export default function HomeExperience() {
     onFailure: (taskError) => {
       console.error(taskError);
       setTone("error");
-      setStatus("Training failed");
+      setStatus(taskError.message || "Indexing failed — please try again");
     },
   });
   const isTraining = isSubmittingTraining || ingestionTask.isActive;
@@ -122,17 +131,25 @@ export default function HomeExperience() {
 
   function handlePrimaryTutorAction() {
     if (hasEmbeddedData) {
-      handleOpenChat();
+      void handleOpenChat();
       return;
     }
+
+    void handleTrainTutor();
   }
 
-  function handleOpenChat() {
+  async function handleOpenChat() {
     if (isOpeningChat || isDeleting) {
       return;
     }
 
     setIsOpeningChat(true);
+
+    try {
+      await syncChatWithMaterials(await fetchMaterialsFingerprint());
+    } catch (error) {
+      console.warn("Unable to sync chat with latest materials", error);
+    }
 
     if (!rootRef.current || !chatButtonRef.current) {
       router.push("/chat");
@@ -165,18 +182,20 @@ export default function HomeExperience() {
 
     setIsSubmittingTraining(true);
     setTone("working");
-    setStatus("Training queued");
+    setStatus("Queued — preparing to index");
 
     try {
       const queuedTask = await startIngestion(false);
       ingestionTask.startPolling(
         queuedTask.task_id,
-        queuedTask.message ?? "Training queued",
+        queuedTask.message ?? "Queued — preparing to index",
       );
     } catch (error) {
       console.error(error);
       setTone("error");
-      setStatus("Training failed");
+      setStatus(
+        error instanceof Error ? error.message : "Indexing failed — please try again",
+      );
     } finally {
       setIsSubmittingTraining(false);
     }
@@ -187,7 +206,7 @@ export default function HomeExperience() {
     const files = Array.from(input.files ?? []);
 
     if (files.length === 0) {
-      setSelectedFile("No file selected");
+      setSelectedFile("No PDF selected yet");
       return;
     }
 
@@ -203,51 +222,29 @@ export default function HomeExperience() {
 
     if (invalidFile) {
       setTone("error");
-      setStatus("Choose PDFs only");
+      setStatus("Only PDF files are supported");
       input.value = "";
       return;
     }
 
     setIsUploading(true);
+    setUploadProgress(0);
     setTone("working");
     setStatus(
-      files.length === 1 ? "Uploading material" : "Uploading materials",
+      files.length === 1 ? "Uploading your PDF…" : "Uploading your PDFs…",
     );
 
     try {
-      const formData = new FormData();
-      files.forEach((file) => {
-        formData.append("files", file);
+      ensureNamespaceForNewLibrary();
+      const data = await uploadMaterials(files, {
+        replaceLibrary,
+        onProgress: (progress) => setUploadProgress(progress),
       });
 
-      const response = await fetch(
-        `${API_BASE_URL}/api/v1/ingest/upload-multiple-pdf`,
-        {
-          method: "POST",
-          body: formData,
-        },
-      );
+      const uploadedCount = data.uploaded_count;
+      const failedCount = data.failed_count;
 
-      if (!response.ok) {
-        throw new Error(`Upload failed with status ${response.status}`);
-      }
-
-      const data = (await response.json()) as {
-        files_uploaded?: {
-          filename?: string;
-          s3_key?: string;
-          s3_uri?: string;
-        }[];
-        files_failed?: { filename?: string; error?: string }[];
-        uploaded_count?: number;
-        failed_count?: number;
-      };
-
-      const uploadedCount =
-        data.uploaded_count ?? data.files_uploaded?.length ?? 0;
-      const failedCount = data.failed_count ?? data.files_failed?.length ?? 0;
-
-      if (uploadedCount === 1 && data.files_uploaded?.[0]?.filename) {
+      if (uploadedCount === 1 && data.files_uploaded[0]?.filename) {
         setSelectedFile(data.files_uploaded[0].filename);
       } else {
         setSelectedFile(
@@ -255,18 +252,27 @@ export default function HomeExperience() {
         );
       }
 
-      setTone("success");
+      setTone(failedCount ? "error" : "success");
       setStatus(
         failedCount
-          ? `Uploaded ${uploadedCount}, failed ${failedCount}`
-          : `Uploaded ${uploadedCount} file${uploadedCount === 1 ? "" : "s"}`,
+          ? `Uploaded ${uploadedCount}, ${failedCount} failed`
+          : `Uploaded ${uploadedCount} PDF${uploadedCount === 1 ? "" : "s"} — ready to index`,
       );
+
+      if (uploadedCount > 0) {
+        try {
+          await syncChatWithMaterials(await fetchMaterialsFingerprint());
+        } catch (error) {
+          console.warn("Unable to reset chat after upload", error);
+        }
+      }
     } catch (error) {
       console.error(error);
       setTone("error");
-      setStatus("Upload failed");
+      setStatus(error instanceof Error ? error.message : "Upload failed");
     } finally {
       setIsUploading(false);
+      setUploadProgress(null);
       input.value = "";
     }
   }
@@ -277,7 +283,7 @@ export default function HomeExperience() {
     }
 
     const confirmed = window.confirm(
-      "Delete all uploaded PDFs and embedded tutor data?",
+      "Clear your entire library? This removes all uploaded PDFs and indexed tutor data.",
     );
 
     if (!confirmed) {
@@ -286,15 +292,16 @@ export default function HomeExperience() {
 
     setIsDeleting(true);
     setTone("working");
-    setStatus("Deleting materials");
+    setStatus("Clearing library…");
 
     try {
       const response = await fetch(`${API_BASE_URL}/api/v1/ingest/materials`, {
         method: "DELETE",
+        headers: namespaceHeaders(),
       });
 
       if (!response.ok) {
-        throw new Error(`Delete failed with status ${response.status}`);
+        throw new Error(await parseApiError(response));
       }
 
       const data = (await response.json()) as {
@@ -306,18 +313,23 @@ export default function HomeExperience() {
       const deletedCount = data.deleted_count ?? 0;
       const failedCount = data.failed_count ?? 0;
 
-      setSelectedFile("No file selected");
+      setSelectedFile("No PDF selected yet");
       setTone(failedCount ? "error" : "success");
       setStatus(
         failedCount
-          ? `Deleted ${deletedCount}, failed ${failedCount}`
-          : `Deleted ${deletedCount} file${deletedCount === 1 ? "" : "s"}`,
+          ? `Removed ${deletedCount}, ${failedCount} failed`
+          : `Library cleared — ${deletedCount} PDF${deletedCount === 1 ? "" : "s"} removed`,
       );
+      try {
+        await syncChatWithMaterials(await fetchMaterialsFingerprint());
+      } catch (error) {
+        console.warn("Unable to reset chat after delete", error);
+      }
       void refreshEmbeddedData(false);
     } catch (error) {
       console.error(error);
       setTone("error");
-      setStatus("Delete failed");
+      setStatus(error instanceof Error ? error.message : "Delete failed");
     } finally {
       setIsDeleting(false);
     }
@@ -326,14 +338,14 @@ export default function HomeExperience() {
   const statusClass = {
     idle: "bg-chalk text-ink",
     working: "bg-lemon text-ink",
-    success: "bg-aqua text-ink",
-    error: "bg-tomato text-chalk",
+    success: "bg-lemon text-ink",
+    error: "bg-ink text-lemon",
   }[tone];
 
   const primaryTutorActionText = hasEmbeddedData
-    ? "Chat with tutor"
-    : "Train the model";
-  const materialLabel = isTraining ? "Training ..." : selectedFile;
+    ? "Start chatting"
+    : "Build your tutor";
+  const materialLabel = isTraining ? "Indexing your PDFs…" : selectedFile;
 
   return (
     <main
@@ -348,7 +360,7 @@ export default function HomeExperience() {
           RAG Tutor AI
         </p>
         <p className="hidden text-sm font-bold uppercase tracking-normal sm:block">
-          Learn from your own library
+          Your PDFs, your personal tutor
         </p>
       </header>
 
@@ -358,23 +370,27 @@ export default function HomeExperience() {
             data-animate="rise"
             className="mb-4 w-fit border-2 border-ink bg-lemon px-3 py-1 text-xs font-black uppercase tracking-normal shadow-crisp"
           >
-            Personalized study engine
+            Your personal study tutor
           </p>
 
           <h1
             data-animate="rise"
-            className="max-w-5xl text-[clamp(4.5rem,14vw,12rem)] font-black uppercase leading-[0.78] tracking-normal"
+            className="max-w-5xl font-black uppercase tracking-normal"
           >
-            RAG
-            <span className="block text-tomato">Tutor</span>
+            <span className="block text-[clamp(4.5rem,14vw,12rem)] leading-[0.85]">
+              RAG
+            </span>
+            <span className="mt-3 block w-fit bg-ink px-4 py-2 text-[clamp(4.5rem,14vw,12rem)] leading-[0.85] text-lemon shadow-crisp-sm">
+              Tutor
+            </span>
           </h1>
 
           <p
             data-animate="rise"
             className="mt-7 max-w-xl text-lg font-semibold leading-8 text-graphite sm:text-xl"
           >
-            Train a focused AI tutor on your PDFs, then ask questions that stay
-            grounded in your material.
+            Upload your PDFs, build a tutor on your material, then ask questions
+            and get answers with page citations.
           </p>
         </div>
 
@@ -383,7 +399,7 @@ export default function HomeExperience() {
             <div className="mb-5 flex items-start justify-between gap-4">
               <div>
                 <h2 className="text-3xl font-black uppercase leading-none sm:text-5xl">
-                  Tutor Studio
+                  Study Studio
                 </h2>
                 <div className="mt-3 flex flex-wrap items-center gap-2">
                   <p className="text-sm font-bold uppercase tracking-normal text-graphite">
@@ -411,12 +427,12 @@ export default function HomeExperience() {
                 type="button"
                 onClick={handlePrimaryTutorAction}
                 disabled={isOpeningChat || isDeleting || isTraining}
-                className="whitespace-nowrap border-2 border-ink bg-chalk px-3 py-2 text-xs font-black uppercase text-ink shadow-[4px_4px_0_#171717] transition-transform hover:-translate-y-0.5 disabled:cursor-wait disabled:opacity-70 motion-safe:animate-bounce"
+                className="whitespace-nowrap border-2 border-ink bg-chalk px-3 py-2 text-xs font-black uppercase text-ink shadow-crisp-sm transition-transform hover:-translate-y-0.5 disabled:cursor-wait disabled:opacity-70 motion-safe:animate-bounce"
               >
                 {isOpeningChat
-                  ? "Opening Chat"
+                  ? "Opening chat…"
                   : isTraining
-                    ? "Training"
+                    ? "Indexing…"
                     : primaryTutorActionText}
               </button>
             </div>
@@ -426,27 +442,40 @@ export default function HomeExperience() {
                 type="button"
                 onClick={() => fileInputRef.current?.click()}
                 disabled={isUploading || isDeleting}
-                className="min-h-40 border-2 border-ink bg-aqua p-5 text-left text-ink transition-transform hover:-translate-y-1 disabled:cursor-not-allowed disabled:opacity-70"
+                className="min-h-40 border-2 border-ink bg-lemon p-5 text-left text-ink transition-transform hover:-translate-y-1 disabled:cursor-not-allowed disabled:opacity-70"
               >
                 <span className="block text-sm font-black uppercase tracking-normal">
-                  Action 01
+                  Step 1
                 </span>
                 <span className="mt-8 block text-3xl font-black uppercase leading-none">
-                  {isUploading ? "Uploading" : "Upload Material"}
+                  {isUploading ? "Uploading…" : "Upload PDFs"}
                 </span>
+                {isUploading && uploadProgress !== null ? (
+                  <div className="mt-4">
+                    <div className="h-2 border-2 border-ink bg-paper">
+                      <div
+                        className="h-full bg-lemon transition-all"
+                        style={{ width: `${uploadProgress}%` }}
+                      />
+                    </div>
+                    <p className="mt-2 text-xs font-bold uppercase">
+                      {uploadProgress}%
+                    </p>
+                  </div>
+                ) : null}
               </button>
 
               <button
                 type="button"
                 onClick={handleTrainTutor}
                 disabled={isTraining || isDeleting}
-                className="min-h-40 border-2 border-ink bg-ink p-5 text-left text-chalk transition-transform hover:-translate-y-1 disabled:cursor-not-allowed disabled:opacity-70"
+                className="min-h-40 border-2 border-ink bg-ink p-5 text-left text-lemon transition-transform hover:-translate-y-1 disabled:cursor-not-allowed disabled:opacity-70"
               >
                 <span className="block text-sm font-black uppercase tracking-normal">
-                  Action 02
+                  Step 2
                 </span>
                 <span className="mt-8 block text-3xl font-black uppercase leading-none">
-                  {isTraining ? "Training" : "Train Tutor"}
+                  {isTraining ? "Indexing…" : "Build Tutor"}
                 </span>
               </button>
 
@@ -461,8 +490,24 @@ export default function HomeExperience() {
               />
             </div>
 
+            <label className="mt-4 flex items-start gap-3 border-2 border-ink bg-paper px-4 py-3 text-sm font-semibold">
+              <input
+                type="checkbox"
+                checked={replaceLibrary}
+                onChange={(event) => setReplaceLibrary(event.target.checked)}
+                disabled={isUploading || isDeleting || isTraining}
+                className="mt-1 h-4 w-4 border-2 border-ink"
+              />
+              <span>
+                Replace library when uploading
+                <span className="mt-1 block text-xs font-bold uppercase text-graphite">
+                  Remove existing PDFs before adding new ones
+                </span>
+              </span>
+            </label>
+
             <div className="mt-5 grid gap-4 sm:grid-cols-3">
-              {["Extract", "Embed", "Teach"].map((item, index) => (
+              {["Upload", "Index", "Ask"].map((item, index) => (
                 <div
                   key={item}
                   data-animate="float"
@@ -470,8 +515,8 @@ export default function HomeExperience() {
                     index === 0
                       ? "bg-lemon"
                       : index === 1
-                        ? "bg-paper"
-                        : "bg-tomato text-chalk"
+                        ? "bg-chalk"
+                        : "bg-ink text-lemon"
                   }`}
                 >
                   <p className="text-xs font-black uppercase tracking-normal">
@@ -490,9 +535,9 @@ export default function HomeExperience() {
               disabled={
                 !hasEmbeddedData || isDeleting || isUploading || isTraining
               }
-              className="mt-4 min-h-14 w-full border-2 border-ink bg-tomato px-5 py-3 text-left text-sm font-black uppercase tracking-normal text-chalk transition-transform hover:-translate-y-1 disabled:cursor-not-allowed disabled:opacity-70 sm:text-base"
+              className="mt-4 min-h-14 w-full border-2 border-ink bg-ink px-5 py-3 text-left text-sm font-black uppercase tracking-normal text-lemon transition-transform hover:-translate-y-1 disabled:cursor-not-allowed disabled:opacity-70 sm:text-base"
             >
-              {isDeleting ? "Deleting Materials" : "Delete Materials"}
+              {isDeleting ? "Clearing library…" : "Clear library"}
             </button>
           </section>
         </div>

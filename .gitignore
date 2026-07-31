@@ -6,3 +6,11 @@
 # Logs and temporary files
 *.log
 *.tmp
+
+# Python virtualenvs (any subproject)
+.venv/
+venv/
+
+# Env files with secrets (examples are tracked per-subproject .gitignore)
+.env
+.env.local

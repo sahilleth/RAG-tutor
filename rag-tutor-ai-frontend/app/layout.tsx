@@ -5,7 +5,8 @@ import "./globals.css";
 
 export const metadata: Metadata = {
   title: "RAG Tutor AI",
-  description: "A personalized tutor trained on your study material.",
+  description:
+    "Upload your PDFs, build a personal tutor, and get answers grounded in your own study material.",
 };
 
 export default function RootLayout({

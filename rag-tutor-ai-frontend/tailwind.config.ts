@@ -4,26 +4,29 @@ const config: Config = {
   content: [
     "./app/**/*.{js,ts,jsx,tsx,mdx}",
     "./components/**/*.{js,ts,jsx,tsx,mdx}",
-    "./lib/**/*.{js,ts,jsx,tsx,mdx}"
+    "./lib/**/*.{js,ts,jsx,tsx,mdx}",
   ],
   theme: {
     extend: {
       colors: {
-        ink: "#171717",
-        paper: "#faf8f3",
-        chalk: "#ffffff",
-        graphite: "#2f2f2f",
-        tomato: "#f05a3f",
-        aqua: "#17bebb",
-        lemon: "#ffd84d",
-        moss: "#536b48"
+        ink: "#0a0a0a",
+        paper: "#fff3bf",
+        chalk: "#fffef5",
+        graphite: "#4a4a4a",
+        tomato: "#0a0a0a",
+        aqua: "#ffe566",
+        lemon: "#ffc400",
+        moss: "#0a0a0a",
       },
       boxShadow: {
-        crisp: "8px 8px 0 #171717"
-      }
-    }
+        crisp: "8px 8px 0 #0a0a0a",
+        "crisp-sm": "4px 4px 0 #0a0a0a",
+        "crisp-md": "5px 5px 0 #0a0a0a",
+        "crisp-xs": "3px 3px 0 #0a0a0a",
+      },
+    },
   },
-  plugins: []
+  plugins: [],
 };
 
 export default config;

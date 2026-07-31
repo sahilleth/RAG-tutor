@@ -1,11 +1,27 @@
 
-# Environment variables
-.env*
+# Environment variables (keep .env.example tracked)
+.env
+.env.*
+!.env.example
+
+# Secrets
 *.pem*
 
+# Python
+.venv/
 venv/
 __pycache__/
 *.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
 
+# Local data / caches
 temp_compressed/
-data/
+data/*
+!data/eval_questions.example.json
+
+# Build artifacts
+*.egg-info/
+dist/
+build/

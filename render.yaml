@@ -47,7 +47,62 @@ services:
       - key: AWS_S3_PREFIX
         value: materials
       - key: CORS_ORIGINS
-        value: http://localhost:3000,https://personalized-rag-tutor.vercel.app
+        value: http://localhost:3000,http://127.0.0.1:3000
+      - key: REDIS_URL
+        fromService:
+          type: keyvalue
+          name: rag-tutor-redis
+          property: connectionString
+      - key: CELERY_BROKER_URL
+        fromService:
+          type: keyvalue
+          name: rag-tutor-redis
+          property: connectionString
+      - key: CELERY_RESULT_BACKEND
+        fromService:
+          type: keyvalue
+          name: rag-tutor-redis
+          property: connectionString
+
+  - type: worker
+    name: rag-tutor-celery
+    runtime: python
+    plan: free
+    region: oregon
+    rootDir: rag-tutor-ai-backend
+    buildCommand: pip install -r requirements.txt
+    startCommand: celery -A app.core.celery_app.celery_app worker --loglevel=info --concurrency=1
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.10.14
+      - key: ENVIRONMENT
+        value: production
+      - key: GOOGLE_API_KEY
+        sync: false
+      - key: HUGGINGFACEHUB_API_TOKEN
+        sync: false
+      - key: PINECONE_API_KEY
+        sync: false
+      - key: PINECONE_INDEX_NAME
+        sync: false
+      - key: EMBEDDING_MODEL
+        value: ibm-granite/granite-embedding-97m-multilingual-r2
+      - key: EMBEDDING_DIMENSIONS
+        value: 384
+      - key: HUGGINGFACE_EMBEDDING_API_URL
+        value: https://router.huggingface.co/hf-inference
+      - key: HYBRID_ALPHA
+        value: 0.5
+      - key: AWS_ACCESS_KEY_ID
+        sync: false
+      - key: AWS_SECRET_ACCESS_KEY
+        sync: false
+      - key: AWS_REGION
+        value: us-east-1
+      - key: AWS_S3_BUCKET
+        sync: false
+      - key: AWS_S3_PREFIX
+        value: materials
       - key: REDIS_URL
         fromService:
           type: keyvalue

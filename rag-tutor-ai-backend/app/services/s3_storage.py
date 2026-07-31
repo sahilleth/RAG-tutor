@@ -5,6 +5,7 @@ from pathlib import Path
 from typing import BinaryIO
 
 from app.core.config import s3_settings
+from app.core.namespace import get_current_namespace, resolve_namespace
 
 
 @dataclass(frozen=True)
@@ -61,9 +62,15 @@ class S3StorageService:
             raise RuntimeError("AWS_S3_BUCKET is not configured.")
         return s3_settings.AWS_S3_BUCKET
 
-    def _prefix(self):
-        prefix = s3_settings.AWS_S3_PREFIX.strip("/")
-        return f"{prefix}/" if prefix else ""
+    def _prefix(self, namespace: str | None = None):
+        base_prefix = s3_settings.AWS_S3_PREFIX.strip("/")
+        resolved_namespace = resolve_namespace(namespace or get_current_namespace())
+
+        if not resolved_namespace:
+            return f"{base_prefix}/" if base_prefix else ""
+
+        parts = [part for part in [base_prefix, resolved_namespace] if part]
+        return f"{'/'.join(parts)}/"
 
     def _safe_filename(self, filename):
         name = Path(filename or "material.pdf").name

@@ -1,7 +1,11 @@
+import logging
+
 from redis.asyncio import Redis
 from redis.exceptions import RedisError
 
 from app.core.config import redis_settings
+
+logger = logging.getLogger(__name__)
 
 redis_client = Redis.from_url(
     redis_settings.REDIS_URL,
@@ -16,7 +20,7 @@ async def ping_redis() -> bool:
     try:
         return bool(await redis_client.ping())
     except RedisError as err:
-        print(f"Redis health check failed: {err}")
+        logger.warning("Redis health check failed: %s", err)
         return False
 
 async def close_redis() -> None:

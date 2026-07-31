@@ -1,4 +1,7 @@
 import hashlib
+import json
+import logging
+from pathlib import Path
 from threading import RLock
 from typing import Any
 
@@ -7,8 +10,21 @@ from langchain_core.documents import Document
 from langchain_core.embeddings import Embeddings
 from langchain_pinecone import PineconeVectorStore
 
-from app.core.config import ingestion_settings, global_settings
-from app.db.bm25 import BM25SparseEncoder
+from app.core.config import chat_settings, ingestion_settings, global_settings
+from app.core.namespace import get_current_namespace, namespace_storage_key, resolve_namespace
+from app.db.bm25 import CorpusBM25Store
+from app.rag.query_enhancement import build_search_queries
+from app.rag.retrieval import (
+    apply_score_threshold,
+    compress_context_documents,
+    diversify_by_page,
+    enrich_context_documents,
+    filter_by_relative_score,
+    merge_retrieval_results,
+    rerank_documents,
+)
+
+logger = logging.getLogger(__name__)
 
 
 class HuggingFaceRouterEmbeddings(Embeddings):
@@ -43,7 +59,9 @@ class HuggingFaceRouterEmbeddings(Embeddings):
         return self._normalize(self._coerce_vector(response))
 
     def _post(self, payload: dict[str, Any]):
-        try:
+        from app.core.retry import retry_call
+
+        def send_request():
             response = requests.post(
                 self.api_url,
                 headers={
@@ -54,6 +72,13 @@ class HuggingFaceRouterEmbeddings(Embeddings):
                 timeout=60,
             )
             response.raise_for_status()
+            return response
+
+        try:
+            response = retry_call(
+                send_request,
+                operation_name="Hugging Face embedding request",
+            )
         except requests.exceptions.HTTPError as exc:
             response = exc.response
             status_code = response.status_code if response is not None else "unknown"
@@ -143,8 +168,34 @@ class VectorDatabase:
     def __init__(self):
         self.embeddings = None
         self.db = None
-        self.sparse_encoder = BM25SparseEncoder()
+        self._bm25_stores: dict[str, CorpusBM25Store] = {}
         self._lock = RLock()
+
+    def _resolve_namespace(self, namespace: str | None = None) -> str:
+        return resolve_namespace(namespace or get_current_namespace())
+
+    def _namespace_dir(self, namespace: str | None = None) -> Path:
+        storage_key = namespace_storage_key(namespace)
+        return Path(ingestion_settings.DATA_DIR) / "namespaces" / storage_key
+
+    def _indexed_files_path(self, namespace: str | None = None) -> Path:
+        return self._namespace_dir(namespace) / "indexed_files.json"
+
+    def get_sparse_encoder(self, namespace: str | None = None) -> CorpusBM25Store:
+        resolved = self._resolve_namespace(namespace)
+
+        if resolved not in self._bm25_stores:
+            store = CorpusBM25Store(
+                store_dir=self._namespace_dir(resolved) / "bm25_corpus",
+            )
+            store.load()
+            self._bm25_stores[resolved] = store
+
+        return self._bm25_stores[resolved]
+
+    @property
+    def sparse_encoder(self) -> CorpusBM25Store:
+        return self.get_sparse_encoder()
 
     def get_embeddings(self):
         if self.embeddings is None:
@@ -182,23 +233,46 @@ class VectorDatabase:
 
         return index
 
-    def warm_up(self):
+    def warm_up(self, namespace: str | None = None):
         db = self.get_db()
         index = getattr(db, "_index", None)
+        resolved = self._resolve_namespace(namespace)
 
         if index is None:
             return {
+                "namespace": resolved,
                 "total_vector_count": 0,
-                "has_embeddings": False
+                "has_embeddings": False,
             }
 
         stats = index.describe_index_stats()
-        total_vector_count = self._extract_total_vector_count(stats)
+        total_vector_count = self._extract_namespace_vector_count(stats, resolved)
 
         return {
+            "namespace": resolved,
             "total_vector_count": total_vector_count,
-            "has_embeddings": total_vector_count > 0
+            "has_embeddings": total_vector_count > 0,
+            "bm25_corpus_ready": self.get_sparse_encoder(resolved).is_ready,
         }
+
+    def _extract_namespace_vector_count(self, stats, namespace: str) -> int:
+        if isinstance(stats, dict):
+            namespaces = stats.get("namespaces") or {}
+            if namespace in namespaces:
+                namespace_stats = namespaces[namespace] or {}
+                return int(namespace_stats.get("vector_count", 0) or 0)
+            if not namespace and "" in namespaces:
+                return int((namespaces[""] or {}).get("vector_count", 0) or 0)
+            return self._extract_total_vector_count_from_dict(stats)
+
+        namespaces = getattr(stats, "namespaces", None)
+        if namespaces and namespace in namespaces:
+            namespace_stats = namespaces[namespace]
+            if isinstance(namespace_stats, dict):
+                return int(namespace_stats.get("vector_count", 0) or 0)
+            return int(getattr(namespace_stats, "vector_count", 0) or 0)
+
+        return self._extract_total_vector_count(stats)
 
     def _extract_total_vector_count(self, stats):
         if isinstance(stats, dict):
@@ -221,19 +295,51 @@ class VectorDatabase:
             int(namespace_stats.get("vector_count", 0) or 0)
             for namespace_stats in namespaces.values()
         )
-    
-    def get_existing_files(self):
+
+    def _load_indexed_files(self, namespace: str | None = None) -> set[str]:
+        indexed_files_path = self._indexed_files_path(namespace)
+        if not indexed_files_path.exists():
+            return set()
+
+        try:
+            return set(json.loads(indexed_files_path.read_text(encoding="utf-8")))
+        except json.JSONDecodeError:
+            return set()
+
+    def _save_indexed_files(self, files: set[str], namespace: str | None = None):
+        indexed_files_path = self._indexed_files_path(namespace)
+        indexed_files_path.parent.mkdir(parents=True, exist_ok=True)
+        indexed_files_path.write_text(
+            json.dumps(sorted(files), indent=2),
+            encoding="utf-8",
+        )
+
+    def mark_files_indexed(self, source_files: list[str], namespace: str | None = None):
+        indexed = self._load_indexed_files(namespace)
+        indexed.update(source_file for source_file in source_files if source_file)
+        self._save_indexed_files(indexed, namespace)
+
+    def get_existing_files(self, namespace: str | None = None):
+        resolved = self._resolve_namespace(namespace)
+        indexed = self._load_indexed_files(resolved)
+
+        if indexed:
+            logger.info(
+                "Found %s indexed files from manifest for namespace %s.",
+                len(indexed),
+                resolved,
+            )
+            return indexed
+
         try:
             index = self.get_index()
-
             dummy_vector = [0.0] * ingestion_settings.EMBEDDING_DIMENSIONS
-
             results = index.query(
                 vector=dummy_vector,
                 top_k=10000,
-                include_metadata=True
+                include_metadata=True,
+                namespace=resolved,
             )
-
             matches = getattr(results, "matches", None)
             if matches is None and isinstance(results, dict):
                 matches = results.get("matches", [])
@@ -248,26 +354,34 @@ class VectorDatabase:
                 if source_file:
                     existing_files.add(source_file)
 
-            print(f"📁 Found {len(existing_files)} unique files already in Pinecone.")
+            self._save_indexed_files(existing_files, resolved)
+            logger.info(
+                "Found %s unique files already in Pinecone namespace %s.",
+                len(existing_files),
+                resolved,
+            )
             return existing_files
-
-        except Exception as e:
-            print(f"⚠️ Error fetching existing files from Pinecone: {e}")
+        except Exception as exc:
+            logger.warning(
+                "Error fetching existing files from Pinecone namespace %s: %s",
+                resolved,
+                exc,
+            )
             return set()
 
-    def check_file_exists(self, filename: str) -> bool:
-        """
-        Pinecone check: Unlike Chroma, we can't 'get all'. 
-        Query with a placeholder vector so this metadata check does not spend an
-        embedding API call before ingestion.
-        """
-        index = self.get_index()
+    def check_file_exists(self, filename: str, namespace: str | None = None) -> bool:
+        resolved = self._resolve_namespace(namespace)
 
+        if filename in self._load_indexed_files(resolved):
+            return True
+
+        index = self.get_index()
         results = index.query(
             vector=[1.0] + [0.0] * (ingestion_settings.EMBEDDING_DIMENSIONS - 1),
             top_k=1,
             filter={"source_file": filename},
-            include_metadata=False
+            include_metadata=False,
+            namespace=resolved,
         )
         matches = getattr(results, "matches", None)
 
@@ -276,12 +390,16 @@ class VectorDatabase:
 
         return len(matches or []) > 0
 
-    def add_documents(self, chunks, batch_size: int = 100):
+    def add_documents(self, chunks, batch_size: int = 100, namespace: str | None = None):
         if not chunks:
             return
 
+        resolved = self._resolve_namespace(namespace)
+        sparse_encoder = self.get_sparse_encoder(resolved)
         texts = [chunk.page_content for chunk in chunks]
-        sparse_vectors = self.sparse_encoder.encode_documents(texts)
+        start_index = len(sparse_encoder._corpus_texts)
+        sparse_encoder.append_and_refit(texts)
+        sparse_vectors = sparse_encoder._document_sparse_vectors[start_index:]
         index = self.get_index()
 
         for start in range(0, len(chunks), batch_size):
@@ -294,7 +412,7 @@ class VectorDatabase:
                 chunk_index = start + offset
                 metadata = dict(chunk.metadata or {})
                 metadata["text"] = chunk.page_content
-                metadata["retrieval_strategy"] = "hybrid_dense_bm25"
+                metadata["retrieval_strategy"] = "hybrid_dense_bm25_v2"
 
                 vector = {
                     "id": self._document_id(chunk, chunk_index),
@@ -307,18 +425,46 @@ class VectorDatabase:
 
                 vectors.append(vector)
 
-            index.upsert(vectors=vectors)
-            print(f"Uploaded hybrid batch {start // batch_size + 1}...")
+            from app.core.retry import retry_call
 
-    def hybrid_search(self, query: str, k: int, alpha: float = 0.5):
+            retry_call(
+                lambda vectors=vectors: index.upsert(vectors=vectors, namespace=resolved),
+                operation_name="Pinecone upsert",
+            )
+            logger.info(
+                "Uploaded hybrid batch %s to namespace %s...",
+                start // batch_size + 1,
+                resolved,
+            )
+
+        indexed_sources = {
+            (chunk.metadata or {}).get("source_file")
+            for chunk in chunks
+            if (chunk.metadata or {}).get("source_file")
+        }
+        self.mark_files_indexed(list(indexed_sources), resolved)
+
+    def hybrid_search(
+        self,
+        query: str,
+        k: int,
+        alpha: float = 0.5,
+        metadata_filter: dict | None = None,
+        namespace: str | None = None,
+    ):
+        resolved = self._resolve_namespace(namespace)
+        sparse_encoder = self.get_sparse_encoder(resolved)
         dense_query = self.get_embeddings().embed_query(query)
-        sparse_query = self.sparse_encoder.encode_query(query)
+        sparse_query = sparse_encoder.encode_query(query)
         alpha = min(max(alpha, 0), 1)
         query_kwargs = {
             "vector": [value * alpha for value in dense_query],
             "top_k": k,
             "include_metadata": True
         }
+
+        if metadata_filter:
+            query_kwargs["filter"] = metadata_filter
 
         if sparse_query["indices"]:
             query_kwargs["sparse_vector"] = {
@@ -329,7 +475,62 @@ class VectorDatabase:
                 ]
             }
 
-        results = self.get_index().query(**query_kwargs)
+        results = self.get_index().query(**query_kwargs, namespace=resolved)
+        return self._matches_to_documents(results)
+
+    def enhanced_search(
+        self,
+        query: str,
+        history: list[dict] | None = None,
+        source_file: str | None = None,
+        include_debug: bool = False,
+        namespace: str | None = None,
+    ) -> list[Document] | tuple[list[Document], dict]:
+        resolved = self._resolve_namespace(namespace)
+        queries = build_search_queries(query, history=history)
+        metadata_filter = {"source_file": source_file} if source_file else None
+        candidate_k = max(chat_settings.RERANK_TOP_N, chat_settings.RETRIEVAL_K)
+
+        result_lists = [
+            self.hybrid_search(
+                search_query,
+                k=candidate_k,
+                alpha=chat_settings.HYBRID_ALPHA,
+                metadata_filter=metadata_filter,
+                namespace=resolved,
+            )
+            for search_query in queries
+        ]
+
+        merged = merge_retrieval_results(result_lists)
+        filtered = apply_score_threshold(merged)
+        diversified = diversify_by_page(filtered, chat_settings.RERANK_TOP_N)
+        reranked = rerank_documents(query, diversified, chat_settings.RETRIEVAL_K)
+        relevant = filter_by_relative_score(reranked)
+        enriched = enrich_context_documents(relevant)
+        compressed = compress_context_documents(enriched)
+
+        if include_debug:
+            debug = {
+                "namespace": resolved,
+                "queries": queries,
+                "candidate_count": len(merged),
+                "selected_count": len(compressed),
+                "chunks": [
+                    {
+                        "source": (doc.metadata or {}).get("source_name"),
+                        "page": (doc.metadata or {}).get("page"),
+                        "score": (doc.metadata or {}).get("score"),
+                        "preview": doc.page_content[:180],
+                    }
+                    for doc in compressed
+                ],
+            }
+            return compressed, debug
+
+        return compressed
+
+    def _matches_to_documents(self, results):
         matches = getattr(results, "matches", None)
 
         if matches is None and isinstance(results, dict):
@@ -372,7 +573,12 @@ class VectorDatabase:
         ])
         return hashlib.sha256(raw_id.encode("utf-8")).hexdigest()
 
-    def delete_documents_by_source_files(self, source_files: list[str]):
+    def delete_documents_by_source_files(
+        self,
+        source_files: list[str],
+        namespace: str | None = None,
+    ):
+        resolved = self._resolve_namespace(namespace)
         unique_source_files = [
             source_file
             for source_file in dict.fromkeys(source_files)
@@ -382,18 +588,28 @@ class VectorDatabase:
         if not unique_source_files:
             return []
 
-        db = self.get_db()
+        index = self.get_index()
         deleted_sources = []
 
         for source_file in unique_source_files:
-            db.delete(filter={"source_file": source_file})
+            index.delete(filter={"source_file": source_file}, namespace=resolved)
             deleted_sources.append(source_file)
+
+        indexed = self._load_indexed_files(resolved)
+        indexed.difference_update(unique_source_files)
+        self._save_indexed_files(indexed, resolved)
 
         return deleted_sources
 
-    def reset_db(self):
-        print("⚠️ Wiping Pinecone Index...")
-        self.get_db().delete(delete_all=True)
+    def reset_db(self, namespace: str | None = None):
+        resolved = self._resolve_namespace(namespace)
+        logger.warning("Wiping Pinecone namespace %s and local BM25 manifest.", resolved)
+        self.get_index().delete(delete_all=True, namespace=resolved)
+        self.get_sparse_encoder(resolved).reset()
+        self._save_indexed_files(set(), resolved)
+        indexed_files_path = self._indexed_files_path(resolved)
+        if indexed_files_path.exists():
+            indexed_files_path.unlink(missing_ok=True)
 
 
 vector_db = VectorDatabase()

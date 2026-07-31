@@ -1,0 +1,10 @@
+[
+  {
+    "question": "What is the main topic of chapter 1?",
+    "expected_keywords": ["introduction", "overview"]
+  },
+  {
+    "question": "Explain the key concept introduced early in the material.",
+    "expected_keywords": ["concept", "definition"]
+  }
+]

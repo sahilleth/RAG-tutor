@@ -2,6 +2,11 @@
   "name": "rag-tutor-ai-frontend",
   "version": "0.1.0",
   "private": true,
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/sahilleth/RAG-tutor.git"
+  },
+  "homepage": "https://github.com/sahilleth/RAG-tutor#readme",
   "scripts": {
     "dev": "next dev",
     "build": "next build",
@@ -12,7 +17,9 @@
     "gsap": "^3.12.5",
     "next": "^14.2.0",
     "react": "^18.3.1",
-    "react-dom": "^18.3.1"
+    "react-dom": "^18.3.1",
+    "react-markdown": "^10.1.0",
+    "remark-gfm": "^4.0.1"
   },
   "devDependencies": {
     "@types/node": "^20.11.30",
